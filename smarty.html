@@ -1,0 +1,694 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Three.js Runner – Avatars + Coins + Monsters</title>
+  <script src="https://badasstechie.github.io/frosty/lib/sweetalert.min.js"></script>
+  <script src="https://badasstechie.github.io/frosty/lib/86/three.min.js"></script>
+  <style>
+    html,body{margin:0;height:100%;background:#001018;}
+    canvas{width:100%;height:100%;}
+  </style>
+</head>
+<body>
+<script>
+"use strict";
+// quiet logs to keep console clean
+console.log = () => null;
+
+window.onload = function () {
+  // --- Globals ---
+  let camera, scene, renderer;
+  let sun, ground;
+  let speed, freeze;
+  let sphericalHelper = new THREE.Spherical();
+  let timeElapsed, clock, animClock, mixer;
+  let mixers = new Array(14), animClocks = new Array(14);
+  let animationFrame;
+  let player, playerIsMoving = false, playerHasCrashed = false;
+  let pool = [], active = [];     // obstacles in pool & active on track
+  let score = 0, scoreLabel;
+  let coinCount = 0, coinTarget = 15, coinLabel;
+  let fx, hit, fxVol;
+  let sphereMaterial;
+  let currentLane = 0;
+  const laneAngles = [degToRad(91.5), degToRad(90), degToRad(88.5)];
+  const laneWidth = 1.5, groundRadius = 26;
+  let selectedAvatar = 'snowman';
+
+  // ---------- SETUP (WELCOME) ----------
+  function welcome() {
+    sphereMaterial = new THREE.MeshPhongMaterial({ color: 0xffffff });
+    THREE.ImageUtils.crossOrigin = '';
+    sphereMaterial.map = THREE.ImageUtils.loadTexture('https://badasstechie.github.io/frosty/textures/snow.jpg');
+
+    scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x003344);
+    camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+    renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.body.appendChild(renderer.domElement);
+
+    sun = new THREE.DirectionalLight(0xffffff, 0.8);
+    sun.position.set(0, 4, 1.25);
+    scene.add(sun);
+
+    // show avatar preview (snowman)
+    player = buildAvatar('snowman', false);
+    player.rotation.y = degToRad(165);
+    player.rotation.x = degToRad(10);
+    scene.add(player);
+    camera.position.y = 0.4;
+    camera.position.z = 0.8;
+
+    loadFx();
+    loadHit();
+
+    renderer.render(scene, camera);
+
+    // Character select
+    swal({
+      title: "Choose your character",
+      text: "Pick an avatar to start!",
+      buttons: {
+        snowman: { text: "⛄ Snowman", value: "snowman" },
+        penguin: { text: "🐧 Penguin", value: "penguin" },
+        monster: { text: "👾 Monster", value: "monster" }
+      }
+    }).then(val => {
+      selectedAvatar = val || 'snowman';
+      // controls hint
+      swal({
+        title: "How to play",
+        text: (/Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent))
+          ? 'Swipe left or right to move'
+          : 'Use ← / → arrow keys to move',
+        button: "Play"
+      }).then(() => {
+        // reset welcome preview
+        scene.remove(player);
+        document.body.removeChild(renderer.domElement);
+        init();
+        animate();
+      });
+    });
+  }
+
+  // ---------- GAME INIT ----------
+  function init() {
+    speed = 0.006;
+    freeze = false;
+    timeElapsed = new THREE.Clock();
+    clock = new THREE.Clock();
+    animClock = new THREE.Clock();
+    mixers.fill(null);
+    animClocks.fill(null);
+    playerIsMoving = false;
+    playerHasCrashed = false;
+    pool = [];
+    active = [];
+    currentLane = 0;
+    score = 0;
+    coinCount = 0;
+
+    scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x0a1e22, 0.12);
+    camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+    renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+    renderer.setClearColor(0x001018, 1);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.body.appendChild(renderer.domElement);
+
+    camera.position.z = 6.5;
+    camera.position.y = 2.5;
+
+    addGround();
+    addLight();
+    seedPool();
+
+    player = buildAvatar(selectedAvatar, true);
+    scene.add(player);
+    player.position.y = 1.18;
+    player.position.z = 3.875;
+
+    if (fxVol) fxVol.gain.value = 1;
+
+    // HUD
+    scoreLabel = document.createElement('div');
+    scoreLabel.style.position = 'absolute';
+    scoreLabel.style.top = '0px';
+    scoreLabel.style.left = '0px';
+    scoreLabel.style.width = '100%';
+    scoreLabel.style.height = '32px';
+    scoreLabel.style.fontFamily = 'system-ui, Arial';
+    scoreLabel.style.fontSize = '18px';
+    scoreLabel.style.fontWeight = '700';
+    scoreLabel.style.color = '#bdf';
+    scoreLabel.style.textShadow = '0 0 8px #000';
+    scoreLabel.style.textAlign = 'center';
+    scoreLabel.style.lineHeight = '32px';
+    scoreLabel.innerHTML = "Score: 0";
+    document.body.appendChild(scoreLabel);
+
+    coinLabel = document.createElement('div');
+    coinLabel.style.position = 'absolute';
+    coinLabel.style.top = '34px';
+    coinLabel.style.left = '0px';
+    coinLabel.style.width = '100%';
+    coinLabel.style.height = '28px';
+    coinLabel.style.fontFamily = 'system-ui, Arial';
+    coinLabel.style.fontSize = '16px';
+    coinLabel.style.fontWeight = '700';
+    coinLabel.style.color = '#ffd866';
+    coinLabel.style.textShadow = '0 0 8px #000';
+    coinLabel.style.textAlign = 'center';
+    coinLabel.style.lineHeight = '28px';
+    coinLabel.innerHTML = "Coins: 0 / " + coinTarget;
+    document.body.appendChild(coinLabel);
+
+    document.onkeydown = handleKeyDown;
+    window.addEventListener('resize', onWindowResize, false);
+
+    // touch controls
+    document.addEventListener('touchstart', handleTouchStart, false);
+    document.addEventListener('touchmove', handleTouchMove, false);
+  }
+
+  // ---------- AUDIO ----------
+  function loadFx() {
+    const url = 'https://badasstechie.github.io/frosty/audio/fx.mp3';
+    window.AudioContext = window.AudioContext || window.webkitAudioContext;
+    let context = new AudioContext();
+    fx = context.createBufferSource();
+    fxVol = context.createGain();
+    fx.connect(fxVol);
+    fxVol.connect(context.destination);
+    let request = new XMLHttpRequest();
+    request.open('GET', url, true);
+    request.responseType = 'arraybuffer';
+    request.onload = function () {
+      context.decodeAudioData(request.response, function (response) {
+        fx.buffer = response;
+        fx.loop = true;
+        fxVol.gain.value = 0;
+        try { fx.start(0); } catch(e){}
+      }, function () { console.error('The request failed.'); });
+    }
+    request.send();
+  }
+
+  function loadHit() {
+    let listener = new THREE.AudioListener();
+    camera && camera.add(listener);
+    hit = new THREE.Audio(listener);
+    let audioLoader = new THREE.AudioLoader();
+    audioLoader.load('https://badasstechie.github.io/frosty/audio/hit.mp3', function (buffer) {
+      hit.setBuffer(buffer);
+      hit.setLoop(false);
+      hit.setVolume(1.5);
+    });
+  }
+
+  // ---------- WORLD ----------
+  function addGround() {
+    let sphereGeometry = new THREE.SphereBufferGeometry(groundRadius, 200, 200);
+    ground = new THREE.Mesh(sphereGeometry, sphereMaterial);
+    ground.receiveShadow = true;
+    ground.rotation.z = -degToRad(90);
+    scene.add(ground);
+    ground.position.y = -24;
+    ground.position.z = -3;
+    addWorldTrees();
+  }
+
+  function addLight() {
+    let hemisphereLight = new THREE.HemisphereLight(0xbdf7ff, 0x000000, 0.9);
+    scene.add(hemisphereLight);
+    sun = new THREE.DirectionalLight(0xcde6ff, 0.9);
+    sun.position.set(12, 6, -7);
+    sun.castShadow = true;
+    sun.shadow.mapSize.width = 256;
+    sun.shadow.mapSize.height = 256;
+    sun.shadow.camera.near = 0.5;
+    sun.shadow.camera.far = 50;
+    scene.add(sun);
+  }
+
+  // ---------- AVATARS ----------
+  function buildAvatar(type, withSkis) {
+    if (type === 'penguin') return buildPenguin(withSkis);
+    if (type === 'monster') return buildTinyMonster(withSkis);
+    return buildSnowman(withSkis);
+  }
+
+  function buildSnowman(ski) {
+    // (from original, trimmed materials reused)
+    const snowman = new THREE.Object3D();
+    const white = new THREE.MeshBasicMaterial({ color: 0xd5d9ef });
+    const black = new THREE.MeshBasicMaterial({ color: 0x000000 });
+    const red   = new THREE.MeshBasicMaterial({ color: 0xff3333 });
+    const orange= new THREE.MeshBasicMaterial({ color: 0xe66000 });
+
+    if (ski) {
+      const rectGeo = new THREE.BoxBufferGeometry(0.2, 0.06, 1.4);
+      const blue = new THREE.MeshBasicMaterial({ color: 0x265C95 });
+      let s1 = new THREE.Mesh(rectGeo, blue); s1.position.set(0.3, 0.03, 0); snowman.add(s1);
+      let s2 = new THREE.Mesh(rectGeo, blue); s2.position.set(-0.3, 0.04, 0); snowman.add(s2);
+    }
+    let trunk = new THREE.Mesh(new THREE.SphereBufferGeometry(0.45, 20, 20), white); trunk.position.y=0.45; snowman.add(trunk);
+    let top   = new THREE.Mesh(new THREE.SphereBufferGeometry(0.3, 20, 20), white); top.position.y=0.95; snowman.add(top);
+    let head  = new THREE.Mesh(new THREE.SphereBufferGeometry(0.2, 20, 20), white); head.position.y=1.35; snowman.add(head);
+
+    let scarf = new THREE.Mesh(new THREE.TorusBufferGeometry(0.18, 0.02, 16, 30, 6.3), black);
+    scarf.position.y=1.22; scarf.rotation.x=Math.PI/2; snowman.add(scarf);
+
+    let hatBrim = new THREE.Mesh(new THREE.CylinderBufferGeometry(0.16,0.16,0.03,20), black);
+    hatBrim.position.y=1.55; rotateAbout(hatBrim, new THREE.Vector3(0,1.3,0), new THREE.Vector3(0,0,1), -degToRad(15)); snowman.add(hatBrim);
+    let hatBand = new THREE.Mesh(new THREE.CylinderBufferGeometry(0.12,0.12,0.05,20), red);
+    hatBand.position.y=1.575; rotateAbout(hatBand, new THREE.Vector3(0,1.3,0), new THREE.Vector3(0,0,1), -degToRad(15)); snowman.add(hatBand);
+    let hatTop  = new THREE.Mesh(new THREE.CylinderBufferGeometry(0.12,0.12,0.2,20), black);
+    hatTop.position.y=1.7; rotateAbout(hatTop, new THREE.Vector3(0,1.3,0), new THREE.Vector3(0,0,1), -degToRad(15)); snowman.add(hatTop);
+
+    let nose = new THREE.Mesh(new THREE.ConeBufferGeometry(0.025, 0.1, 15), orange);
+    nose.position.y=1.6; rotateAbout(nose, new THREE.Vector3(0,1.35,0), new THREE.Vector3(1,0,0), -degToRad(75)); snowman.add(nose);
+
+    snowman.scale.set(0.42, 0.42, 0.42);
+    return snowman;
+  }
+
+  function buildPenguin(ski) {
+    const p = new THREE.Object3D();
+    const black = new THREE.MeshBasicMaterial({ color: 0x111111 });
+    const white = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    const yellow= new THREE.MeshBasicMaterial({ color: 0xffc107 });
+    // body
+    let body = new THREE.Mesh(new THREE.SphereBufferGeometry(0.4, 20, 20), black);
+    body.scale.set(0.8, 1.1, 0.8);
+    body.position.y = 0.6;
+    p.add(body);
+    // tummy
+    let tummy = new THREE.Mesh(new THREE.SphereBufferGeometry(0.3, 20, 20), white);
+    tummy.scale.set(0.6, 0.7, 0.4);
+    tummy.position.set(0, 0.65, -0.18);
+    p.add(tummy);
+    // head
+    let head = new THREE.Mesh(new THREE.SphereBufferGeometry(0.24, 20, 20), black);
+    head.position.y = 1.1;
+    p.add(head);
+    // beak
+    let beak = new THREE.Mesh(new THREE.ConeBufferGeometry(0.06, 0.18, 12), yellow);
+    beak.position.set(0, 1.05, -0.25);
+    beak.rotation.x = -Math.PI/2.6;
+    p.add(beak);
+    // feet
+    let foot1 = new THREE.Mesh(new THREE.BoxBufferGeometry(0.22, 0.05, 0.25), yellow);
+    foot1.position.set(0.18, 0.23, 0.15);
+    let foot2 = foot1.clone(); foot2.position.x = -0.18;
+    p.add(foot1); p.add(foot2);
+
+    if (ski) {
+      const skiMat = new THREE.MeshBasicMaterial({ color: 0x1565c0 });
+      let ski1 = new THREE.Mesh(new THREE.BoxBufferGeometry(0.2,0.06,1.4), skiMat); ski1.position.set(0.25,0.03,0); p.add(ski1);
+      let ski2 = new THREE.Mesh(new THREE.BoxBufferGeometry(0.2,0.06,1.4), skiMat); ski2.position.set(-0.25,0.03,0); p.add(ski2);
+    }
+
+    p.scale.set(0.55,0.55,0.55);
+    return p;
+  }
+
+  function buildTinyMonster(ski) {
+    const m = new THREE.Object3D();
+    const body = new THREE.Mesh(new THREE.BoxBufferGeometry(0.7,0.7,0.7), new THREE.MeshBasicMaterial({ color: 0x7e57c2 }));
+    body.position.y = 0.75;
+    m.add(body);
+    let eyeL = new THREE.Mesh(new THREE.SphereBufferGeometry(0.08,16,16), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+    eyeL.position.set(-0.15, 1.0, -0.32); m.add(eyeL);
+    let pupilL = new THREE.Mesh(new THREE.SphereBufferGeometry(0.04,16,16), new THREE.MeshBasicMaterial({ color: 0x000000 }));
+    pupilL.position.set(-0.15, 1.0, -0.37); m.add(pupilL);
+    let eyeR = eyeL.clone(); eyeR.position.x = 0.15; m.add(eyeR);
+    let pupilR = pupilL.clone(); pupilR.position.x = 0.15; m.add(pupilR);
+    // horns
+    let hornMat = new THREE.MeshBasicMaterial({ color: 0xff8a80 });
+    let horn = new THREE.Mesh(new THREE.ConeBufferGeometry(0.08,0.25,8), hornMat);
+    horn.position.set(-0.2,1.2,-0.05); horn.rotation.x = -0.4; m.add(horn);
+    let horn2 = horn.clone(); horn2.position.x = 0.2; m.add(horn2);
+    // skis?
+    if (ski) {
+      const skiMat = new THREE.MeshBasicMaterial({ color: 0x43a047 });
+      let s1 = new THREE.Mesh(new THREE.BoxBufferGeometry(0.22,0.06,1.2), skiMat); s1.position.set(0.25,0.03,0); m.add(s1);
+      let s2 = new THREE.Mesh(new THREE.BoxBufferGeometry(0.22,0.06,1.2), skiMat); s2.position.set(-0.25,0.03,0); m.add(s2);
+    }
+    m.scale.set(0.7,0.7,0.7);
+    return m;
+  }
+
+  // ---------- OBJECTS ----------
+  function createTree() {
+    const tree = new THREE.Object3D();
+    let trunk = new THREE.Mesh(new THREE.CylinderBufferGeometry(0.1,0.1,0.5), new THREE.MeshStandardMaterial({ color: 0x775544 }));
+    trunk.position.y = 0.25; tree.add(trunk);
+    let layer1 = new THREE.Mesh(new THREE.CylinderBufferGeometry(0.4,0.7,0.4,8,6), new THREE.MeshStandardMaterial({ color: 0x2e7d32 }));
+    layer1.position.y=0.7; layer1.castShadow=true; tree.add(layer1);
+    let layer2 = new THREE.Mesh(new THREE.CylinderBufferGeometry(0.2,0.5,0.4,8,6), new THREE.MeshStandardMaterial({ color: 0x2e7d32 }));
+    layer2.position.y=1.1; layer2.castShadow=true; tree.add(layer2);
+    let top = new THREE.Mesh(new THREE.ConeBufferGeometry(0.3,0.4,8,6), new THREE.MeshStandardMaterial({ color: 0x2e7d32 }));
+    top.position.y=1.5; top.castShadow=true; tree.add(top);
+    tree.scale.set(0.36,0.5,0.36);
+    tree.rotation.y += degToRad(90);
+    tree.userData.kind = 'tree';
+    return tree;
+  }
+
+  function createSnowball(radius) {
+    let g = new THREE.SphereBufferGeometry(radius, 10, 10);
+    let m = new THREE.MeshBasicMaterial({ color: 0xd5d9ef });
+    let s = new THREE.Mesh(g, m);
+    s.scale.set(0.39, 0.36, 0.39);
+    s.userData.kind = 'snowball';
+    return s;
+  }
+
+  function createCoin() {
+    // a simple spinning coin
+    let coin = new THREE.Mesh(
+      new THREE.TorusBufferGeometry(0.18, 0.05, 12, 24),
+      new THREE.MeshBasicMaterial({ color: 0xffd54f })
+    );
+    coin.userData.kind = 'coin';
+    return coin;
+  }
+
+  function createEnemyMonster() {
+    // red enemy monster (hazard)
+    let enemy = new THREE.Mesh(
+      new THREE.BoxBufferGeometry(0.5, 0.5, 0.5),
+      new THREE.MeshBasicMaterial({ color: 0xe53935 })
+    );
+    enemy.userData.kind = 'enemy';
+    return enemy;
+  }
+
+  function seedPool() {
+    for (let i = 0; i < 14; i++) pool.push(createTree());
+    for (let i = 0; i < 6; i++)  pool.push(createSnowball(0.7));
+    for (let i = 0; i < 12; i++) pool.push(createCoin());
+    for (let i = 0; i < 6; i++)  pool.push(createEnemyMonster());
+  }
+
+  function addWorldTrees() {
+    let numTrees = 36, gap = 2*Math.PI/numTrees;
+    for (let i = 0; i < numTrees; ++i) {
+      spawnAround(false, 0, true, i*gap);
+      spawnAround(false, 0, false, i*gap);
+    }
+  }
+
+  // place objects either in lane (true) or outer scenery (false)
+  function spawnAround(inLane, lane, isLeft, row) {
+    let newObj;
+    if (inLane) {
+      if (pool.length === 0) return;
+      // choose what to spawn on the lane:
+      // 0-0.45 trees/snowballs, 0.45-0.8 coin, 0.8-1.0 enemy
+      const r = Math.random();
+      if (r < 0.35) newObj = takeFromPool('tree');        // mostly trees
+      else if (r < 0.45) newObj = takeFromPool('snowball');
+      else if (r < 0.8)  newObj = takeFromPool('coin');
+      else               newObj = takeFromPool('enemy');
+
+      if (!newObj) return;
+
+      newObj.visible = true;
+      active.push(newObj);
+
+      const offsetY = (newObj.type === "Mesh") ? 0.273 : 0;
+      sphericalHelper.set(groundRadius + offsetY, laneAngles[lane], degToRad(257) - ground.rotation.x);
+    } else {
+      // world clutter trees
+      newObj = createTree();
+      sphericalHelper.set(groundRadius, isLeft ? degToRad(93 + (Math.random()*3)) : degToRad(87 - (Math.random()*3)), row);
+    }
+
+    newObj.position.setFromSpherical(sphericalHelper);
+
+    if (newObj.type !== "Mesh") {
+      let rollingGroundVector = ground.position.clone().normalize();
+      let objVector = newObj.position.clone().normalize();
+      newObj.quaternion.setFromUnitVectors(objVector, rollingGroundVector);
+      newObj.rotation.x += (Math.random()*(2*Math.PI/10)) - Math.PI/10;
+    }
+
+    if (newObj.userData.kind === 'coin') {
+      // stand coin upright
+      newObj.rotation.y = Math.random()*Math.PI;
+      newObj.rotation.x = Math.PI/2;
+    }
+
+    ground.add(newObj);
+  }
+
+  function takeFromPool(kind) {
+    // find index of first object with desired kind; if none, take any
+    let idx = pool.findIndex(o => o.userData && o.userData.kind === kind);
+    if (idx === -1) idx = 0;
+    const obj = pool.splice(idx,1)[0];
+    return obj;
+  }
+
+  function addToPath() {
+    // choose 1-2 lanes to populate
+    let lanes = [0,1,2];
+    let lane = Math.floor(Math.random()*3);
+    spawnAround(true, lane);
+    lanes.splice(lane,1);
+    if (Math.random() > 0.5) {
+      lane = Math.floor(Math.random()*2);
+      spawnAround(true, lanes[lane]);
+    }
+  }
+
+  function removeFromPath() {
+    let objPos = new THREE.Vector3(), toRemove = [];
+    active.forEach((obj) => {
+      objPos.setFromMatrixPosition(obj.matrixWorld);
+
+      // simple coin spin & enemy wiggle
+      if (obj.userData.kind === 'coin') obj.rotation.z += 0.2;
+      if (obj.userData.kind === 'enemy') obj.rotation.y += 0.05;
+
+      if (objPos.z > 6 && obj.visible) {
+        toRemove.push(obj);
+      } else {
+        // collision test
+        const dist = objPos.distanceTo(player.position);
+        if (dist <= 0.4) {
+          if (obj.userData.kind === 'coin') {
+            // collect
+            coinCount++;
+            coinLabel.innerText = `Coins: ${coinCount} / ${coinTarget}`;
+            toRemove.push(obj);
+            if (coinCount >= coinTarget) {
+              // WIN!
+              fxVol.gain.value = 0;
+              freeze = true;
+              setTimeout(() => {
+                swal({
+                  title: "You Win! 🏆",
+                  text: `Collected ${coinCount} coins!`,
+                  icon: "success",
+                  buttons: { cancel: "Quit", confirm: "Play Again" }
+                }).then(val => {
+                  cancelAnimationFrame(animationFrame);
+                  cleanupDom();
+                  init();
+                  animate();
+                });
+              }, 200);
+            }
+          } else {
+            // hit hazard
+            if (!playerHasCrashed) onCrash();
+          }
+        }
+      }
+    });
+
+    // recycle
+    toRemove.forEach((obj) => {
+      const i = active.indexOf(obj);
+      if (i >= 0) active.splice(i,1);
+      pool.push(obj);
+      obj.visible = false;
+    });
+  }
+
+  function onCrash() {
+    fxVol.gain.value = 0;
+    try { hit.play(); } catch(e){}
+    playerHasCrashed = true;
+    freeze = true;
+    player.visible = false;
+    explode({ x: player.position.x, y: player.position.y + 0.5, z: player.position.z }, 1, 0.5);
+    setTimeout(function () {
+      swal({
+        title: "Poof!",
+        text: "You crashed.",
+        icon: "error",
+        buttons: { cancel: "Quit", confirm: "Restart" }
+      }).then(val => {
+        cancelAnimationFrame(animationFrame);
+        cleanupDom();
+        init();
+        animate();
+      });
+    }, 500);
+  }
+
+  function cleanupDom() {
+    if (renderer && renderer.domElement && renderer.domElement.parentNode) {
+      document.body.removeChild(renderer.domElement);
+    }
+    if (scoreLabel && scoreLabel.parentNode) document.body.removeChild(scoreLabel);
+    if (coinLabel && coinLabel.parentNode) document.body.removeChild(coinLabel);
+  }
+
+  // ---------- ANIMATION ----------
+  function movePlayer(moveLeft, duration) {
+    if ((currentLane == -1 && moveLeft) || (currentLane == 1 && !moveLeft) || playerIsMoving) return;
+    let dX = moveLeft ? -laneWidth * player.scale.x : laneWidth * player.scale.x;
+    let dTheta = moveLeft ? -degToRad(30) : degToRad(30);
+
+    let movement = new THREE.VectorKeyframeTrack('.position', [0, duration],
+      [player.position.x, player.position.y, player.position.z,
+       player.position.x + dX, player.position.y, player.position.z]);
+
+    let yAxis = new THREE.Vector3(0,1,0);
+    let qI = new THREE.Quaternion().setFromAxisAngle(yAxis, 0);
+    let qF = new THREE.Quaternion().setFromAxisAngle(yAxis, dTheta);
+    let rotation = new THREE.QuaternionKeyframeTrack('.quaternion', [0, duration/2, duration],
+      [qI.x,qI.y,qI.z,qI.w, qF.x,qF.y,qF.z,qF.w, qI.x,qI.y,qI.z,qI.w]);
+
+    let clip = new THREE.AnimationClip('strafe', duration, [movement, rotation]);
+    mixer = new THREE.AnimationMixer(player);
+    mixer.addEventListener('finished', function(){ playerIsMoving = false; });
+    let anim = mixer.clipAction(clip);
+    anim.setLoop(THREE.LoopOnce);
+    anim.clampWhenFinished = true;
+    playerIsMoving = true;
+    anim.play();
+    currentLane += moveLeft ? -1 : 1;
+  }
+
+  function animate() {
+    if (!freeze) {
+      ground.rotation.x += speed;
+
+      if (timeElapsed.getElapsedTime() > 1 && clock.getElapsedTime() > 0.5) {
+        clock.start();
+        addToPath();
+
+        if (!playerHasCrashed) {
+          if (score % 50 == 0 && score != 0) speed += 0.001;
+          score++;
+          scoreLabel.innerText = 'Score: ' + score.toString();
+        }
+      }
+
+      removeFromPath();
+    }
+
+    render();
+    animationFrame = requestAnimationFrame(animate);
+  }
+
+  function render() {
+    if (!freeze && mixer) mixer.update(animClock.getDelta());
+    mixers.forEach((m,i)=>{ if (m) m.update(animClocks[i].getDelta()); });
+    renderer.render(scene, camera);
+  }
+
+  // ---------- FX ----------
+  function explode(origin, range, duration) {
+    for (let i = 0; i < mixers.length; ++i) if (mixers[i] !== null) return;
+    let balls = [];
+    for (let i = 0; i < 14; ++i) {
+      let s = new THREE.Mesh(new THREE.SphereBufferGeometry(0.08, 12, 12), new THREE.MeshBasicMaterial({ color: 0xd5d9ef }));
+      s.position.set(origin.x, origin.y, origin.z); balls.push(s); scene.add(s);
+    }
+    const c = Math.cos(degToRad(45));
+    let coords = [
+      {x:0,y:0,z:range},{x:0,y:range,z:0},{x:range,y:0,z:0},{x:0,y:0,z:-range},
+      {x:0,y:-range,z:0},{x:-range,y:0,z:0},
+      {x:range*c,y:range*c,z:range*c},{x:-range*c,y:-range*c,z:-range*c},
+      {x:range*c,y:range*c,z:-range*c},{x:range*c,y:-range*c,z:range*c},
+      {x:-range*c,y:range*c,z:range*c},{x:range*c,y:-range*c,z:-range*c},
+      {x:-range*c,y:range*c,z:-range*c},{x:-range*c,y:-range*c,z:range*c}
+    ];
+    let clips=[], anims=[];
+    for (let i=0;i<14;++i){
+      clips.push(new THREE.AnimationClip('explode', duration, [
+        new THREE.VectorKeyframeTrack('.position', [0,duration],
+          [balls[i].position.x,balls[i].position.y,balls[i].position.z,
+           balls[i].position.x+coords[i].x,balls[i].position.y+coords[i].y,balls[i].position.z+coords[i].z])
+      ]));
+      animClocks[i] = new THREE.Clock();
+      mixers[i] = new THREE.AnimationMixer(balls[i]);
+      ((idx)=>{
+        mixers[idx].addEventListener('finished', function(){
+          scene.remove(balls[idx]); mixers[idx]=null; animClocks[idx]=null;
+        });
+      })(i);
+      anims.push(mixers[i].clipAction(clips[clips.length -1]));
+      anims[anims.length-1].setLoop(THREE.LoopOnce);
+      anims[anims.length-1].clampWhenFinished = true;
+      anims[anims.length-1].play();
+    }
+  }
+
+  // ---------- UTILS & EVENTS ----------
+  function rotateAbout(obj, pivot, axis, theta) {
+    obj.position.sub(pivot);
+    obj.position.applyAxisAngle(axis, theta);
+    obj.position.add(pivot);
+    obj.rotateOnAxis(axis, theta);
+  }
+  function degToRad(d){ return (d/180)*Math.PI; }
+
+  function onWindowResize() {
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+  }
+
+  function handleKeyDown(e) {
+    if (e.keyCode === 37) movePlayer(true, 0.4);
+    else if (e.keyCode === 39) movePlayer(false, 0.4);
+  }
+
+  // touch
+  let xDown=null, yDown=null;
+  function getTouches(evt){ return evt.touches || evt.originalEvent && evt.originalEvent.touches; }
+  function handleTouchStart(evt){
+    const t = getTouches(evt)[0]; xDown=t.clientX; yDown=t.clientY;
+  }
+  function handleTouchMove(evt){
+    if (!xDown || !yDown) return;
+    let xUp = evt.touches[0].clientX;
+    let yUp = evt.touches[0].clientY;
+    let xDiff = xDown - xUp;
+    let yDiff = yDown - yUp;
+    if (Math.abs(xDiff) > Math.abs(yDiff)) {
+      if (xDiff > 0) movePlayer(true, 0.4); else movePlayer(false, 0.4);
+    }
+    xDown = null; yDown = null;
+  }
+
+  // go!
+  welcome();
+};
+</script>
+</body>
+</html>
